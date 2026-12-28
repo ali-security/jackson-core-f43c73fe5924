@@ -1,13 +1,262 @@
 package tools.jackson.core.unittest.sym;
 
+import java.nio.charset.StandardCharsets;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.Collections;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Random;
+
 import org.junit.jupiter.api.Test;
 
+import tools.jackson.core.JsonParser;
+import tools.jackson.core.JsonToken;
+import tools.jackson.core.json.JsonFactory;
 import tools.jackson.core.sym.ByteQuadsCanonicalizer;
+import tools.jackson.core.unittest.JacksonCoreTestBase;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 import static org.junit.jupiter.api.Assertions.fail;
 
 class ByteQuadsCanonicalizerTest
+    extends JacksonCoreTestBase
 {
+    // For property names of 4+ quads the trailing quads must be combined in an
+    // order-dependent way: two names built from the same quads in a different
+    // order should hash to different values, regardless of the table seed.
+    @Test
+    void tailQuadOrderingAffectsLongNameHash()
+    {
+        final int[] base = {
+                0x61626364, 0x65666768, 0x696a6b6c, // q0..q2
+                0x41414141, 0x42424242, 0x43434343, 0x44444444 // tail q3..q6
+        };
+        final int qlen = base.length;
+
+        for (int seed : new int[] { 1, 137, -523743345, 0x7fffffff, 99 }) {
+            ByteQuadsCanonicalizer canon = TestByteQuadsCanonicalizer.createRoot(seed);
+            int baseHash = canon.calcHash(base, qlen);
+
+            // swap two trailing quads -> same quads, different order
+            int[] swapped = base.clone();
+            int tmp = swapped[3]; swapped[3] = swapped[5]; swapped[5] = tmp;
+            assertNotEquals(baseHash, canon.calcHash(swapped, qlen),
+                    "Reordering trailing quads should change hash (seed=" + seed + ")");
+
+            // and a rotation of the whole tail
+            int[] rotated = { base[0], base[1], base[2], base[4], base[5], base[6], base[3] };
+            assertNotEquals(baseHash, canon.calcHash(rotated, qlen),
+                    "Rotating trailing quads should change hash (seed=" + seed + ")");
+        }
+    }
+
+    // [core#1840]: tail quads must not contribute to hash independently of seed:
+    // names found to collide with one seed should not collide with another
+    @Test
+    void longNameCollisionsAreSeedDependent()
+    {
+        final ByteQuadsCanonicalizer canonA = TestByteQuadsCanonicalizer.createRoot(33333);
+        final ByteQuadsCanonicalizer canonB = TestByteQuadsCanonicalizer.createRoot(987654321);
+
+        // Pair that collided for every seed when tail was combined as weighted sum
+        int[] q1 = calcQuads("x0__________aaaaaaak");
+        int[] q2 = calcQuads("x0__________aaabaaat");
+        assertNotEquals(canonA.calcHash(q1, q1.length), canonA.calcHash(q2, q2.length));
+        assertNotEquals(canonB.calcHash(q1, q1.length), canonB.calcHash(q2, q2.length));
+
+        // And then general case: find collisions for seed A among names that
+        // only differ by 2 tail quads, verify they do not collide for seed B
+        final Map<Integer, int[]> seen = new HashMap<>();
+        final Random rnd = new Random(7);
+        int collisions = 0;
+        for (int i = 0; i < 400_000; ++i) {
+            int[] q = calcQuads("x0__________aaaaaaaa");
+            q[3] = rnd.nextInt();
+            q[4] = rnd.nextInt();
+            int[] old = seen.put(canonA.calcHash(q, q.length), q);
+            if (old != null && !Arrays.equals(old, q)) {
+                ++collisions;
+                assertNotEquals(canonB.calcHash(old, old.length), canonB.calcHash(q, q.length),
+                        "Collision for one seed should not be collision for another");
+            }
+        }
+        // sanity check: 400k names over 32-bit hash should give some collisions
+        assertTrue(collisions > 0);
+    }
+
+    // Second quad of 2-quad names (5 to 8 bytes) must not contribute to hash
+    // independently of seed: names found to collide with one seed should not
+    // collide with another
+    @Test
+    void twoQuadCollisionsAreSeedDependent()
+    {
+        final ByteQuadsCanonicalizer canonA = TestByteQuadsCanonicalizer.createRoot(33333);
+        final ByteQuadsCanonicalizer canonB = TestByteQuadsCanonicalizer.createRoot(987654321);
+
+        final Map<Integer, int[]> seen = new HashMap<>();
+        final Random rnd = new Random(7);
+        int collisions = 0;
+        for (int i = 0; i < 400_000; ++i) {
+            int[] q = { rnd.nextInt(), rnd.nextInt() };
+            int[] old = seen.put(canonA.calcHash(q[0], q[1]), q);
+            if (old != null && !Arrays.equals(old, q)) {
+                ++collisions;
+                assertNotEquals(canonB.calcHash(old[0], old[1]), canonB.calcHash(q[0], q[1]),
+                        "Collision for one seed should not be collision for another");
+            }
+        }
+        // sanity check: 400k names over 32-bit hash should give some collisions
+        assertTrue(collisions > 0);
+    }
+
+    // Changes to 2 adjacent quads must not cancel each other out for a significant
+    // portion of seeds (all cases here used to, for at least 20% of seeds)
+    @Test
+    void adjacentQuadChangesDoNotCancelOut()
+    {
+        final int[] base3 = calcQuads("fieldName123");
+        _verifyRarelyCollides(base3, _change(base3, 1, 1, 0x21));
+        _verifyRarelyCollides(base3, _change(base3, 1, 0x80000000, 0x80010000));
+
+        final int[] base4 = calcQuads("fieldName1234567");
+        _verifyRarelyCollides(base4, _change(base4, 1, 1, 0x21));
+        _verifyRarelyCollides(base4, _change(base4, 2, 0x80000000, 0x88000000));
+
+        final int[] base5 = calcQuads("customerFieldName123");
+        _verifyRarelyCollides(base5, _change(base5, 1, 1, 0x21));
+        _verifyRarelyCollides(base5, _change(base5, 2, 0x80000000, 0x88000000));
+    }
+
+    private static int[] _change(int[] base, int ix, int xor1, int xor2)
+    {
+        int[] q = base.clone();
+        q[ix] ^= xor1;
+        q[ix + 1] ^= xor2;
+        return q;
+    }
+
+    private static void _verifyRarelyCollides(int[] q1, int[] q2)
+    {
+        final int seedCount = 1_000;
+        final Random rnd = new Random(7);
+        int collisions = 0;
+        for (int i = 0; i < seedCount; ++i) {
+            final ByteQuadsCanonicalizer canon = TestByteQuadsCanonicalizer.createRoot(rnd.nextInt());
+            if (_hash(canon, q1) == _hash(canon, q2)) {
+                ++collisions;
+            }
+        }
+        assertTrue(collisions < (seedCount / 20),
+                "Same names collide for "+collisions+" out of "+seedCount+" seeds");
+    }
+
+    private static int _hash(ByteQuadsCanonicalizer canon, int[] q)
+    {
+        return (q.length == 3) ? canon.calcHash(q[0], q[1], q[2])
+                : canon.calcHash(q, q.length);
+    }
+
+    // [core#1938]: all bits of the last quad must affect low bits of hash (used as index):
+    // names that only differ in upper bits of one of its bytes should not all end up
+    // in the same primary slot
+    @Test
+    void upperBitsOfLastQuadAffectIndex() throws Exception
+    {
+        for (String template : new String[] {
+                "fieldNam?123", "fieldName123?567", "customerFieldNam?123" }) {
+            for (int seed : new int[] { 1, 137, 33333, 987654321 }) {
+                ByteQuadsCanonicalizer symbols = TestByteQuadsCanonicalizer.createRoot(seed)
+                        .makeChild(JsonFactory.Feature.collectDefaults());
+                // characters with same 2 lowest bits
+                for (char c : "aeimquyAEIMQUY159".toCharArray()) {
+                    String name = template.replace('?', c);
+                    int[] q = calcQuads(name);
+                    symbols.addName(name, q, q.length);
+                }
+                assertEquals(17, symbols.size());
+                assertTrue(symbols.primaryCount() >= 9,
+                        "Only "+symbols.primaryCount()+" of 17 names in primary slots for '"
+                        +template+"', seed "+seed);
+            }
+        }
+    }
+
+    // [core#1840]: names that only differ by order of quads 4-9 used to have the same
+    // hash regardless of seed, so a document with enough of them filled the spill-over
+    // area of the symbol table and failed parsing (hash collision DoS check).
+    @Test
+    void permutedTailQuadNamesDoNotCollide() throws Exception
+    {
+        final List<String> names = _permutedTailQuadNames("x0__________");
+        final byte[] doc = _doc(names);
+        final JsonFactory f = new JsonFactory();
+        for (int mode : ALL_BINARY_MODES) {
+            int count = 0;
+            try (JsonParser p = createParser(f, mode, doc)) {
+                JsonToken t;
+                while ((t = p.nextToken()) != null) {
+                    if (t == JsonToken.PROPERTY_NAME) {
+                        assertEquals(names.get(count), p.currentName());
+                        ++count;
+                    }
+                }
+            }
+            assertEquals(names.size(), count);
+        }
+
+        // and directly against the symbol table, for multiple seeds
+        for (int seed : new int[] { 1, 137, 33333, 987654321 }) {
+            ByteQuadsCanonicalizer symbols = TestByteQuadsCanonicalizer.createRoot(seed)
+                    .makeChild(JsonFactory.Feature.collectDefaults());
+            for (String name : names) {
+                int[] q = calcQuads(name);
+                symbols.addName(name, q, q.length);
+            }
+            assertEquals(names.size(), symbols.size());
+            // with seed-independent collisions, all would share a single primary slot
+            assertTrue(symbols.primaryCount() > (names.size() / 2),
+                    "Only "+symbols.primaryCount()+" of "+names.size()
+                    +" names in primary slots (seed "+seed+")");
+        }
+    }
+
+    private List<String> _permutedTailQuadNames(String prefix)
+    {
+        List<String> result = new ArrayList<>();
+        _permute(new ArrayList<>(Arrays.asList("aaaa", "bbbb", "cccc", "dddd", "eeee", "ffff")),
+                0, prefix, result);
+        return result.subList(0, 700);
+    }
+
+    private void _permute(List<String> quads, int index, String prefix, List<String> result)
+    {
+        if (index == quads.size()) {
+            result.add(prefix + String.join("", quads));
+            return;
+        }
+        for (int i = index; i < quads.size(); ++i) {
+            Collections.swap(quads, index, i);
+            _permute(quads, index + 1, prefix, result);
+            Collections.swap(quads, index, i);
+        }
+    }
+
+    private byte[] _doc(List<String> names)
+    {
+        StringBuilder sb = new StringBuilder("{");
+        for (int i = 0; i < names.size(); ++i) {
+            if (i > 0) {
+                sb.append(',');
+            }
+            sb.append('"').append(names.get(i)).append("\":").append(i);
+        }
+        return sb.append('}').toString().getBytes(StandardCharsets.UTF_8);
+    }
+
     @Test
     void multiplyByFourFifths()
     {
