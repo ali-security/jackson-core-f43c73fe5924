@@ -20,7 +20,7 @@ import static org.junit.jupiter.api.Assertions.assertNull;
 class TestReadHumongousString extends JacksonCoreTestBase
 {
     // disabled because it takes too much memory to run
-    @Disabled
+    @Disabled("Takes too much memory to run in CI")
     // Since we might get infinite loop:
     @Timeout(value = 10, unit = TimeUnit.SECONDS, threadMode = Timeout.ThreadMode.SEPARATE_THREAD)
     @Test

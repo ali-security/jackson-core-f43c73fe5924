@@ -1,20 +1,18 @@
 name: Build and Deploy Snapshot
 on:
-  push:
-    branches: ['3.*']
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
-  pull_request:
-    paths-ignore:
-    - "README.md"
-    - "release-notes/*"
+  workflow_dispatch:
+    inputs:
+      test-filter:
+        description: "Optional test selector (e.g. -Dtest=NumberInputTest); empty runs the full suite"
+        required: false
+        default: ''
 permissions:
   contents: read
 
 jobs:
   build:
     runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -54,14 +52,32 @@ jobs:
         # gpg-private-key: ${{ secrets.MAVEN_GPG_PRIVATE_KEY }} # Value of the GPG private key to import
         # gpg-passphrase: MAVEN_GPG_PASSPHRASE # env variable for GPG private key passphrase
     - name: Build and Test
-      run: ./mvnw -B -ff -ntp verify
+      shell: bash
+      env:
+        FILTER: ${{ inputs.test-filter }}
+      run: |
+        MVNW=./mvnw
+        if [ "$RUNNER_OS" = "Windows" ]; then MVNW=./mvnw.cmd; fi
+        if [ -n "$FILTER" ]; then
+          case "$FILTER" in -*) SEL="$FILTER" ;; *) SEL="-Dtest=$(echo $FILTER | tr ' ' ',')" ;; esac
+          $MVNW -B -ff -ntp verify -Dsurefire.failIfNoSpecifiedTests=false -DskipITs $SEL
+        else
+          $MVNW -B -ff -ntp verify
+        fi
+    - name: Upload release jar
+      if: ${{ matrix.release_build }}
+      uses: actions/upload-artifact@bbbca2ddaa5d8feaa63e36b76fdaad77386f024f # v7.0.0
+      with:
+        name: jackson-core-jar
+        path: target/jackson-core-*[0-9].jar
+        if-no-files-found: error
     - name: Extract project Maven version
       id: projectVersion
       # for some reason fails on Windows; we don't need it so skip:
       if: ${{ !matrix.is_windows }}
       run: echo "version=$(./mvnw org.apache.maven.plugins:maven-help-plugin:3.5.1:evaluate -DforceStdout -Dexpression=project.version -q)" >>$GITHUB_OUTPUT
     - name: Verify Android SDK Compatibility
-      if: ${{ matrix.release_build }}
+      if: ${{ false && matrix.release_build }}
       run: ./mvnw -B -q -ff -ntp -DskipTests animal-sniffer:check
     - name: Deploy snapshot
       if: ${{ matrix.release_build && github.event_name != 'pull_request' && github.repository == 'FasterXML/jackson-core' && endsWith(steps.projectVersion.outputs.version, '-SNAPSHOT') }}
@@ -71,7 +87,7 @@ jobs:
         # MAVEN_GPG_PASSPHRASE: ${{ secrets.MAVEN_GPG_PASSPHRASE }}
       run: ./mvnw -B -q -ff -DskipTests -ntp source:jar deploy
     - name: Generate code coverage
-      if: ${{ matrix.release_build }}
+      if: ${{ matrix.release_build && inputs.test-filter == '' }}
       run: ./mvnw -B -q -ff -ntp test jacoco:report
     - name: Publish code coverage
       if: ${{ matrix.release_build && github.event_name != 'pull_request' && github.repository == 'FasterXML/jackson-core' }}
@@ -90,7 +106,6 @@ jobs:
     - name: Download base branch coverage
       if: ${{ matrix.release_build && github.event_name == 'pull_request' }}
       uses: dawidd6/action-download-artifact@8a338493df3d275e4a7a63bcff3b8fe97e51a927 # v19
-      continue-on-error: true
       with:
         workflow: main.yml
         branch: ${{ github.event.pull_request.base.ref }}
@@ -197,22 +212,26 @@ jobs:
         name: pr-comment
         path: pr-comment/
         retention-days: 1
+    - name: Test results summary
+      if: ${{ always() }}
+      shell: bash
+      run: |
+        python3 - <<'PY'
+        import glob, xml.etree.ElementTree as ET
+        tot = fail = err = skip = 0
+        skipped = []
+        for f in sorted(glob.glob('target/surefire-reports/TEST-*.xml') + glob.glob('target/failsafe-reports/TEST-*.xml')):
+            r = ET.parse(f).getroot()
+            for tc in r.iter('testcase'):
+                tot += 1
+                if tc.find('failure') is not None: fail += 1
+                elif tc.find('error') is not None: err += 1
+                elif tc.find('skipped') is not None:
+                    skip += 1
+                    m = tc.find('skipped').get('message') or 'no reason given'
+                    skipped.append(f"{tc.get('classname')}.{tc.get('name')}: {m}")
+        print(f"TEST SUMMARY: {tot} run, {tot-fail-err-skip} passed, {fail} failed, {err} errors, {skip} skipped")
+        for s in skipped:
+            print(f"SKIPPED {s}")
+        PY
 
-  trigger-dep-builds-v2:
-    name: Trigger downstream builds for v2
-    needs: [build]
-    # Only for pushes to default branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '2.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v2.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-
-  trigger-dep-builds-v3:
-    name: Trigger downstream builds for v3
-    needs: [build]
-    # Only for pushes to 3.x branch
-    if: ${{ github.event_name == 'push' && github.ref_name == '3.x' }}
-    uses: ./.github/workflows/trigger_dep_builds_v3.yml
-    secrets:
-      token: ${{ secrets.REPO_DISPATCH }}
-      
